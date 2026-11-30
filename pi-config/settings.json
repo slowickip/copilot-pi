@@ -1,0 +1,8 @@
+{
+  "defaultProvider": "m365",
+  "defaultModel": "gpt-5.5-think-deeper",
+  "enableInstallTelemetry": false,
+  "compaction": {
+    "enabled": true
+  }
+}

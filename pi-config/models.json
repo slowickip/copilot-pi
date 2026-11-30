@@ -1,0 +1,51 @@
+{
+  "providers": {
+    "m365": {
+      "baseUrl": "http://127.0.0.1:4141/v1",
+      "api": "openai-completions",
+      "apiKey": "not-needed",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "supportsUsageInStreaming": false
+      },
+      "models": [
+        {
+          "id": "gpt-5.5-think-deeper",
+          "name": "M365 Copilot (GPT-5.5 Think Deeper - recommended)",
+          "input": ["text", "image"]
+        },
+        {
+          "id": "gpt-5.6-think-deeper",
+          "name": "M365 Copilot (GPT-5.6 Think Deeper)",
+          "input": ["text", "image"]
+        },
+        {
+          "id": "gpt-6.1-sol",
+          "name": "M365 Copilot (GPT-6.1 Sol - premium)",
+          "input": ["text", "image"]
+        },
+        {
+          "id": "claude-sonnet-4.6",
+          "name": "M365 Copilot (Claude Sonnet 4.6)",
+          "input": ["text", "image"]
+        },
+        {
+          "id": "claude-sonnet-5",
+          "name": "M365 Copilot (Claude Sonnet 5 - premium)",
+          "input": ["text", "image"]
+        },
+        {
+          "id": "claude-opus-4.8",
+          "name": "M365 Copilot (Claude Opus 4.8 - premium)",
+          "input": ["text", "image"]
+        },
+        {
+          "id": "m365-copilot",
+          "name": "M365 Copilot (Auto)",
+          "input": ["text", "image"]
+        }
+      ]
+    }
+  }
+}
