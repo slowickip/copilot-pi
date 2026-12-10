@@ -258,6 +258,8 @@ copilot_pi_ensure_proxy() {
     -e HOST=0.0.0.0 \
     -e M365_AVOID_THROTTLING=1 \
     -e M365_DEBUG=1 \
+    -e M365_NO_CODE_INTERPRETER="${M365_NO_CODE_INTERPRETER:-1}" \
+    -e M365_FRAMING_VARIANT="${M365_FRAMING_VARIANT:-relay_batch}" \
     -e M365_LOGIN_UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome_major}.0.0.0 Safari/537.36" \
     "$image_name" >/dev/null
 

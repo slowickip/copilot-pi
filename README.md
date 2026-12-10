@@ -18,7 +18,7 @@ Zero-admin macOS setup for using your **Microsoft 365 Copilot** seat as the LLM 
 - `uninstall.sh` — Cleanly removes `copilot-pi` containers, image, `~/.m365-proxy-cache`, `.host-proxy/`, `.host-pi/`, and the cloned repo directory (`--keep-auth` / `--keep-repo` supported).
 - `auth-via-chrome.sh` — One-time macOS Chrome interactive SSO/MFA helper that populates `~/.m365-proxy-cache/msal-cache.json` (no stored password or TOTP seed required).
 - `Dockerfile` — Lightweight `node:24-slim` image building `m365-copilot-proxy` + `@earendil-works/pi-coding-agent` (no browser downloads or Docker CLI bloat).
-- `pi-config/models.json` & `pi-config/settings.json` — Configures `pi` for `http://127.0.0.1:4141/v1` with `gpt-5.5-think-deeper` as the default model.
+- `pi-config/models.json` & `pi-config/settings.json` — Configures `pi` for `http://127.0.0.1:4141/v1` with `gpt-5.6-think-deeper` as the default model.
 
 ---
 
@@ -135,8 +135,9 @@ Optional flags:
 
 - **Podman vs Docker:** Scripts auto-detect `podman` or `docker` (override with `COPILOT_PI_CLI=podman` or `COPILOT_PI_CLI=docker`) and automatically pass `--security-opt label=disable` on Podman so the proxy container can read/write `~/.m365-proxy-cache`.
 - **Model selection:** Press `Ctrl+P` or run `/model` inside `pi`.
-  - Standard M365 Copilot Chat seats: `gpt-5.5-think-deeper` (default), `gpt-5.6-think-deeper`, `claude-sonnet-4.6`.
+  - Standard M365 Copilot Chat seats: `gpt-5.6-think-deeper` (default), `claude-sonnet-4.6`, `gpt-5.5-think-deeper`.
   - Paid/premium M365 Copilot seats: also unlocks `gpt-6.1-sol`, `claude-sonnet-5`, and `claude-opus-4.8`.
+- **Cloud `/mnt/data` sandbox avoidance:** `copilot-pi-proxy` sets `M365_NO_CODE_INTERPRETER=1` and `M365_FRAMING_VARIANT=relay_batch` by default so models execute via `pi`'s local macOS tools instead of Microsoft's remote `/mnt/data` Code Interpreter sandbox (especially important on tenants where custom Copilot Studio agents are disabled). If a model still mentions `/mnt/data`, start a fresh `pi` session or switch to `claude-sonnet-4.6` via `/model`.
 - **Lean toolsets:** In non-interactive runs (`-- -p`), keeping tools lean (`--tools bash,read,edit,write`) avoids M365's large-payload "Disengaged" filter.
 - **Throttling protection:** `copilot-pi-proxy` runs with `M365_AVOID_THROTTLING=1` and `M365_DEBUG=1` so it paces long sessions automatically using `~/.m365-proxy-cache/debug.log`.
 - **Re-authenticating:** If your refresh token expires, re-run `./auth-via-chrome.sh` on macOS once.

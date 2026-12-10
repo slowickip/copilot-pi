@@ -11,23 +11,23 @@
       },
       "models": [
         {
-          "id": "gpt-5.5-think-deeper",
-          "name": "M365 Copilot (GPT-5.5 Think Deeper - recommended)",
-          "input": ["text", "image"]
-        },
-        {
           "id": "gpt-5.6-think-deeper",
-          "name": "M365 Copilot (GPT-5.6 Think Deeper)",
-          "input": ["text", "image"]
-        },
-        {
-          "id": "gpt-6.1-sol",
-          "name": "M365 Copilot (GPT-6.1 Sol - premium)",
+          "name": "M365 Copilot (GPT-5.6 Think Deeper - recommended)",
           "input": ["text", "image"]
         },
         {
           "id": "claude-sonnet-4.6",
           "name": "M365 Copilot (Claude Sonnet 4.6)",
+          "input": ["text", "image"]
+        },
+        {
+          "id": "gpt-5.5-think-deeper",
+          "name": "M365 Copilot (GPT-5.5 Think Deeper)",
+          "input": ["text", "image"]
+        },
+        {
+          "id": "gpt-6.1-sol",
+          "name": "M365 Copilot (GPT-6.1 Sol - premium)",
           "input": ["text", "image"]
         },
         {
