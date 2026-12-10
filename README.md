@@ -4,6 +4,7 @@ Single-container macOS Docker setup bundling **Node.js 24**, **Playwright**, **D
 
 ## What's included
 
+- `setup.sh` — Interactive all-in-one macOS setup wizard (preflight checks, Docker build, tool verification, Chrome SSO sign-in, and Docker Compose + Playwright smoke test).
 - `Dockerfile` — Based on `mcr.microsoft.com/playwright:v1.58.2-noble` (Node 24 + pre-installed Chromium/Firefox/WebKit in `/ms-playwright`), adds Linux `docker-ce-cli` + `docker-compose-plugin` (client only, no nested daemon), `jq`, `curl`, globally resolvable `playwright@1.58.2`, `m365-copilot-proxy`, and `@mariozechner/pi-coding-agent`.
 - `pi-config/models.json` & `pi-config/settings.json` — Pre-configures `pi` to talk to the local proxy at `http://127.0.0.1:4141/v1` with `gpt-5.5-think-deeper` as the default model.
 - `pi-config/AGENTS.md` — Baked into `/root/.pi/agent/AGENTS.md` (concatenated with every target repo's own `AGENTS.md`). Instructs `pi` on sibling-container networking (`host.docker.internal:<port>`) and Docker socket safety guardrails.
@@ -25,12 +26,28 @@ Single-container macOS Docker setup bundling **Node.js 24**, **Playwright**, **D
 
 ---
 
-## Step-by-step setup
+## Quick start (interactive setup)
+
+Clone the repository and run the guided setup script—it checks prerequisites, builds the image, verifies all bundled tools, launches the one-time Chrome SSO sign-in, and runs the Docker Compose + Playwright smoke test:
+
+```bash
+git clone https://github.com/slowickip/copilot-pi.git ~/copilot-pi
+cd ~/copilot-pi
+./setup.sh
+```
+
+> Tip: Pass `./setup.sh --yes` to accept default answers non-interactively (reuses an existing image and MSAL cache if present).
+
+---
+
+## Step-by-step manual setup
+
+If you prefer to run or troubleshoot individual steps manually:
 
 ### 1. Clone this repository
 
 ```bash
-git clone <repo-url> ~/copilot-pi
+git clone https://github.com/slowickip/copilot-pi.git ~/copilot-pi
 cd ~/copilot-pi
 ```
 
