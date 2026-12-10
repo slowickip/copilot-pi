@@ -18,7 +18,16 @@ if [[ ! -d "$SCRIPT_DIR/.host-proxy/packages/core/dist" ]]; then
   docker rm "$CID" >/dev/null
 fi
 
-CHROME_BIN="${CHROMIUM_PATH:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
+CHROME_BIN="${CHROMIUM_PATH:-}"
+if [[ -z "$CHROME_BIN" ]]; then
+  if [[ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
+    CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  elif [[ -x "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
+    CHROME_BIN="$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  else
+    CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  fi
+fi
 if [[ ! -x "$CHROME_BIN" ]]; then
   echo "Google Chrome not found at: $CHROME_BIN" >&2
   echo "Set CHROMIUM_PATH to your Chrome/Chromium executable and retry." >&2
@@ -45,8 +54,9 @@ echo "Opening Chrome for one-time M365 Copilot sign-in..."
 echo "Cache target: $M365_CACHE_FILE"
 echo "Complete SSO/MFA in the Chrome window that opens."
 
-"$NODE_BIN" --input-type=module -e '
-  import { getToken } from "'"$SCRIPT_DIR"'/.host-proxy/packages/core/dist/index.mjs";
+PROXY_CORE_PATH="$SCRIPT_DIR/.host-proxy/packages/core/dist/index.mjs" "$NODE_BIN" --input-type=module -e '
+  import { pathToFileURL } from "node:url";
+  const { getToken } = await import(pathToFileURL(process.env.PROXY_CORE_PATH).href);
   const token = await getToken();
   if (!token) {
     console.error("Sign-in did not return a token.");
