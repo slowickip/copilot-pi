@@ -1,35 +1,45 @@
 #!/usr/bin/env bash
 # One-time interactive sign-in using your macOS Google Chrome browser.
 # Saves the MSAL refresh token cache to $HOME/.m365-proxy-cache/msal-cache.json,
-# which the Docker container mounts at /root/.config/opencode-m365 so tokens
-# refresh silently inside Docker without needing a GUI or stored password.
+# which the container mounts at /root/.config/opencode-m365 so tokens refresh
+# silently inside the container without needing a GUI or stored password.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+
 CACHE_DIR="${M365_CACHE_DIR:-$HOME/.m365-proxy-cache}"
+IMAGE_NAME="${COPILOT_PI_IMAGE:-copilot-pi}"
 mkdir -p -m 700 "$CACHE_DIR"
 
-# Extract built proxy core from the Docker image once (no host pnpm install needed)
-if [[ ! -d "$SCRIPT_DIR/.host-proxy/packages/core/dist" ]]; then
-  echo "Extracting proxy core from copilot-pi Docker image..."
-  CID="$(docker create copilot-pi)"
-  rm -rf "$SCRIPT_DIR/.host-proxy"
-  docker cp "$CID:/opt/proxy" "$SCRIPT_DIR/.host-proxy"
-  docker rm "$CID" >/dev/null
+if ! CONTAINER_CLI="$(copilot_pi_detect_cli)"; then
+  echo "Error: neither 'docker' nor 'podman' found in PATH." >&2
+  exit 1
 fi
 
-CHROME_BIN="${CHROMIUM_PATH:-}"
-if [[ -z "$CHROME_BIN" ]]; then
-  if [[ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
-    CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-  elif [[ -x "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
-    CHROME_BIN="$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-  else
-    CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+# Extract built proxy core from the container image, automatically re-extracting
+# whenever the image ID changes after a rebuild/update.
+CURRENT_IMAGE_ID="$("$CONTAINER_CLI" image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null || true)"
+EXTRACTED_IMAGE_ID=""
+if [[ -f "$SCRIPT_DIR/.host-proxy/.image-id" ]]; then
+  EXTRACTED_IMAGE_ID="$(cat "$SCRIPT_DIR/.host-proxy/.image-id" 2>/dev/null || true)"
+fi
+
+if [[ ! -d "$SCRIPT_DIR/.host-proxy/packages/core/dist" || ( -n "$CURRENT_IMAGE_ID" && "$EXTRACTED_IMAGE_ID" != "$CURRENT_IMAGE_ID" ) ]]; then
+  echo "Extracting proxy core from '$IMAGE_NAME' image (via $CONTAINER_CLI)..."
+  CID="$("$CONTAINER_CLI" create "$IMAGE_NAME")"
+  rm -rf "$SCRIPT_DIR/.host-proxy"
+  "$CONTAINER_CLI" cp "$CID:/opt/proxy" "$SCRIPT_DIR/.host-proxy"
+  "$CONTAINER_CLI" rm "$CID" >/dev/null
+  if [[ -n "$CURRENT_IMAGE_ID" ]]; then
+    printf '%s\n' "$CURRENT_IMAGE_ID" > "$SCRIPT_DIR/.host-proxy/.image-id"
   fi
 fi
-if [[ ! -x "$CHROME_BIN" ]]; then
-  echo "Google Chrome not found at: $CHROME_BIN" >&2
+
+CHROME_BIN=""
+if ! CHROME_BIN="$(copilot_pi_find_chrome)"; then
+  echo "Google Chrome not found in /Applications or ~/Applications." >&2
   echo "Set CHROMIUM_PATH to your Chrome/Chromium executable and retry." >&2
   exit 1
 fi

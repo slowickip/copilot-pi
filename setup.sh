@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Interactive guided setup for copilot-pi on macOS (no local admin rights required).
+# Interactive guided setup for copilot-pi on macOS (Docker or Podman; no local admin required).
 #
 # Steps performed:
-#   1. Preflight checks (Docker runtime, Google Chrome, Node.js 22+)
-#   2. Build (or reuse) the copilot-pi Docker image
+#   1. Preflight checks (Docker or Podman engine, Google Chrome, Node.js 22+)
+#   2. Build (or reuse) the copilot-pi container image
 #   3. Verify bundled tools (docker, docker compose, jq, curl, Playwright, m365-proxy, pi)
 #   4. One-time Chrome SSO/MFA sign-in (populates ~/.m365-proxy-cache/msal-cache.json)
 #   5. End-to-end Docker Compose + relative bind-mount + Playwright smoke test
-#   6. Optional live pi check + ready-to-use launch commands
+#   6. Optional live pi check + ready-to-use launch / update / uninstall commands
 #
 # Usage:
 #   ./setup.sh              # interactive walkthrough (recommended)
@@ -16,6 +16,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+
 CACHE_DIR="${M365_CACHE_DIR:-$HOME/.m365-proxy-cache}"
 IMAGE_NAME="${COPILOT_PI_IMAGE:-copilot-pi}"
 AUTO_YES=0
@@ -24,7 +27,7 @@ usage() {
   cat <<'EOF'
 Usage: ./setup.sh [options]
 
-Interactive setup wizard for copilot-pi on macOS.
+Interactive setup wizard for copilot-pi on macOS (supports Docker and Podman).
 
 Options:
   -y, --yes    Accept default answers without prompting (reuses existing image
@@ -109,24 +112,6 @@ ask_yes_no() {
   done
 }
 
-find_chrome() {
-  if [[ -n "${CHROMIUM_PATH:-}" && -x "$CHROMIUM_PATH" ]]; then
-    printf '%s\n' "$CHROMIUM_PATH"
-    return 0
-  fi
-  local candidate
-  for candidate in \
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-    "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-  do
-    if [[ -x "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-  done
-  return 1
-}
-
 node_major_version() {
   local bin="$1"
   "$bin" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo "0"
@@ -155,7 +140,6 @@ find_node_22() {
       fi
     fi
   done
-  # Check nvm installations without requiring nvm to be sourced
   if [[ -d "$HOME/.nvm/versions/node" ]]; then
     local nvm_node
     for nvm_node in $(ls -1d "$HOME/.nvm/versions/node"/v*/bin/node 2>/dev/null | sort -Vr); do
@@ -187,42 +171,49 @@ else
   ok "macOS detected ($(uname -m))"
 fi
 
-if ! command -v docker >/dev/null 2>&1; then
-  err "docker CLI not found in PATH."
-  echo "Install Docker Desktop, OrbStack, or Colima on macOS and re-run ./setup.sh." >&2
+if ! CONTAINER_CLI="$(copilot_pi_detect_cli)"; then
+  err "Neither 'docker' nor 'podman' found in PATH."
+  echo "Install Docker Desktop, Podman Desktop / Podman Machine, OrbStack, or Colima and re-run ./setup.sh." >&2
   exit 1
 fi
 
-if ! docker info >/dev/null 2>&1; then
-  warn "Docker daemon is not running yet."
-  if [[ -d "/Applications/Docker.app" ]] && ask_yes_no "Start Docker Desktop now and wait for it to be ready?" "y"; then
+if ! "$CONTAINER_CLI" info >/dev/null 2>&1; then
+  warn "Container engine ($CONTAINER_CLI) is not running yet."
+  if [[ "$CONTAINER_CLI" == "podman" ]] && ask_yes_no "Start Podman Machine now (podman machine start)?" "y"; then
+    podman machine start
+  elif [[ -d "/Applications/Docker.app" ]] && ask_yes_no "Start Docker Desktop now and wait for it to be ready?" "y"; then
     open -a Docker
     printf 'Waiting for Docker daemon'
-    DOCKER_READY=0
+    ENGINE_READY=0
     for _ in $(seq 1 60); do
-      if docker info >/dev/null 2>&1; then
-        DOCKER_READY=1
+      if "$CONTAINER_CLI" info >/dev/null 2>&1; then
+        ENGINE_READY=1
         break
       fi
       printf '.'
       sleep 2
     done
     printf '\n'
-    if [[ "$DOCKER_READY" -ne 1 ]]; then
+    if [[ "$ENGINE_READY" -ne 1 ]]; then
       err "Docker daemon did not become ready within 2 minutes."
       exit 1
     fi
   else
-    err "Start Docker Desktop, OrbStack, or Colima and re-run ./setup.sh."
+    err "Start Docker Desktop, Podman Machine, OrbStack, or Colima and re-run ./setup.sh."
     exit 1
   fi
 fi
-DOCKER_CTX="$(docker context inspect --format '{{.Name}}' 2>/dev/null || echo default)"
-DOCKER_VER="$(docker info --format '{{.ServerVersion}}' 2>/dev/null || echo unknown)"
-ok "Docker daemon reachable (context: $DOCKER_CTX, server: $DOCKER_VER)"
+
+if copilot_pi_is_podman "$CONTAINER_CLI"; then
+  ok "Container engine reachable: Podman (via $CONTAINER_CLI)"
+else
+  DOCKER_CTX="$("$CONTAINER_CLI" context inspect --format '{{.Name}}' 2>/dev/null || echo default)"
+  DOCKER_VER="$("$CONTAINER_CLI" info --format '{{.ServerVersion}}' 2>/dev/null || echo unknown)"
+  ok "Container engine reachable: Docker (context: $DOCKER_CTX, server: $DOCKER_VER)"
+fi
 
 CHROME_BIN=""
-if CHROME_BIN="$(find_chrome)"; then
+if CHROME_BIN="$(copilot_pi_find_chrome)"; then
   CHROME_VER="$("$CHROME_BIN" --version 2>/dev/null || echo "unknown")"
   ok "Google Chrome found: $CHROME_VER ($CHROME_BIN)"
   export CHROMIUM_PATH="$CHROME_BIN"
@@ -234,7 +225,6 @@ fi
 NODE_BIN=""
 if NODE_BIN="$(find_node_22)"; then
   ok "Host Node.js 22+ found: $("$NODE_BIN" --version) ($NODE_BIN)"
-  # Ensure auth-via-chrome.sh finds this Node binary
   export PATH="$(dirname "$NODE_BIN"):$PATH"
 else
   warn "Host Node.js 22+ not found (only needed for one-time Chrome SSO sign-in)."
@@ -243,36 +233,50 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Step 2: Build Docker image
+# Step 2: Build container image
 # ---------------------------------------------------------------------------
-step_header "2/6 Build Docker image ($IMAGE_NAME)"
+step_header "2/6 Build container image ($IMAGE_NAME)"
 
+LOCAL_HASH="$(copilot_pi_config_hash "$SCRIPT_DIR")"
 NEED_BUILD=1
 BUILD_NO_CACHE=0
-if docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
-  IMG_ID="$(docker image inspect --format '{{slice .Id 7 19}}' "$IMAGE_NAME")"
-  ok "Image '$IMAGE_NAME' already exists (id: $IMG_ID)."
-  if ask_yes_no "Rebuild '$IMAGE_NAME' now?" "n"; then
-    NEED_BUILD=1
-    if ask_yes_no "Use --no-cache (fetches latest m365-copilot-proxy and pi)?" "n"; then
-      BUILD_NO_CACHE=1
+if "$CONTAINER_CLI" image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
+  IMG_ID="$("$CONTAINER_CLI" image inspect --format '{{.Id}}' "$IMAGE_NAME" | sed 's/^sha256://' | cut -c1-12)"
+  IMG_HASH="$("$CONTAINER_CLI" image inspect --format '{{index .Config.Labels "copilot-pi.config-hash"}}' "$IMAGE_NAME" 2>/dev/null || true)"
+  if [[ "$IMG_HASH" != "$LOCAL_HASH" ]]; then
+    warn "Image '$IMAGE_NAME' exists (id: $IMG_ID) but repo Dockerfile/pi-config changed."
+    if ask_yes_no "Rebuild '$IMAGE_NAME' now to apply updates?" "y"; then
+      NEED_BUILD=1
+    else
+      NEED_BUILD=0
     fi
   else
-    NEED_BUILD=0
+    ok "Image '$IMAGE_NAME' already exists and matches repo config (id: $IMG_ID)."
+    if ask_yes_no "Rebuild '$IMAGE_NAME' now?" "n"; then
+      NEED_BUILD=1
+      if ask_yes_no "Use --no-cache (fetches latest apt, proxy, and pi)?" "n"; then
+        BUILD_NO_CACHE=1
+      fi
+    else
+      NEED_BUILD=0
+    fi
   fi
 fi
 
 if [[ "$NEED_BUILD" -eq 1 ]]; then
+  NOW_TS="$(date +%s)"
+  BUILD_ARGS=(
+    --build-arg "CONFIG_HASH=${LOCAL_HASH}"
+    --build-arg "PI_CACHE_BUST=${NOW_TS}"
+  )
   if [[ "$BUILD_NO_CACHE" -eq 1 ]]; then
-    docker build --no-cache -t "$IMAGE_NAME" "$SCRIPT_DIR"
-  else
-    docker build -t "$IMAGE_NAME" "$SCRIPT_DIR"
+    BUILD_ARGS+=(--build-arg "PROXY_CACHE_BUST=${NOW_TS}" --no-cache)
   fi
-  # Keep extracted host proxy in sync with the newly built image
+  "$CONTAINER_CLI" build "${BUILD_ARGS[@]}" -t "$IMAGE_NAME" "$SCRIPT_DIR"
   if [[ -d "$SCRIPT_DIR/.host-proxy" ]]; then
     rm -rf "$SCRIPT_DIR/.host-proxy"
   fi
-  ok "Built Docker image '$IMAGE_NAME'."
+  ok "Built container image '$IMAGE_NAME'."
 fi
 
 # ---------------------------------------------------------------------------
@@ -281,13 +285,14 @@ fi
 step_header "3/6 Verify bundled tools, m365-proxy, and pi config"
 
 if ask_yes_no "Run quick verification inside '$IMAGE_NAME'?" "y"; then
-  docker run --rm "$IMAGE_NAME" bash -euo pipefail -c '
+  "$CONTAINER_CLI" run --rm "$IMAGE_NAME" bash -euo pipefail -c '
     echo "  docker:     $(docker --version)"
     echo "  compose:    $(docker compose version)"
     echo "  jq:         $(jq --version)"
     echo "  curl:       $(curl --version | head -n 1)"
     echo "  playwright: $(playwright --version)"
     node -e "const { chromium } = require(\"playwright\"); console.log(\"  chromium:  \", chromium.executablePath())"
+    echo "  pi:         $(pi --version)"
     test -f /root/.pi/agent/AGENTS.md && echo "  AGENTS.md:  present ($(wc -l < /root/.pi/agent/AGENTS.md) lines)"
     m365-proxy 4141 >/tmp/proxy.log 2>&1 &
     PROXY_OK=0
@@ -301,7 +306,7 @@ if ask_yes_no "Run quick verification inside '$IMAGE_NAME'?" "y"; then
     test "$PROXY_OK" -eq 1
     MODEL_COUNT="$(curl -sf http://127.0.0.1:4141/v1/models | jq ".data | length")"
     echo "  m365-proxy: healthy ($MODEL_COUNT models available)"
-    PI_OFFLINE=1 pi --list-models >/dev/null
+    PI_OFFLINE=1 pi --list-models >/dev/null 2>&1
     echo "  pi config:  OK (default: m365/gpt-5.5-think-deeper)"
   '
   ok "All bundled CLIs, Playwright, m365-proxy, and pi configuration verified."
@@ -368,28 +373,35 @@ EOF
   cat > "$SMOKE_DIR/docker-compose.yml" <<'EOF'
 services:
   web:
-    image: nginx:alpine
+    image: docker.io/library/nginx:alpine
     ports:
       - "18080:80"
     volumes:
       - ./index.html:/usr/share/nginx/html/index.html:ro
 EOF
 
-  "$SCRIPT_DIR/run.sh" "$SMOKE_DIR" -- bash -euo pipefail -c '
+  COPILOT_PI_REPROBE_DOCKER=1 "$SCRIPT_DIR/run.sh" "$SMOKE_DIR" -- bash -euo pipefail -c '
     trap "docker compose down >/dev/null 2>&1 || true" EXIT
     docker compose up -d
+    TARGET_HOST="host.docker.internal"
     for _ in $(seq 1 30); do
-      curl -sf http://host.docker.internal:18080/ >/dev/null 2>&1 && break
+      if curl -sf "http://${TARGET_HOST}:18080/" >/dev/null 2>&1; then
+        break
+      fi
+      if curl -sf "http://host.containers.internal:18080/" >/dev/null 2>&1; then
+        TARGET_HOST="host.containers.internal"
+        break
+      fi
       sleep 0.5
     done
-    curl -sf http://host.docker.internal:18080/ | jq -e ".source == \"relative-bind-mount\"" >/dev/null
-    echo "  curl + jq:  verified relative bind mount via http://host.docker.internal:18080/"
-    node -e "
+    curl -sf "http://${TARGET_HOST}:18080/" | jq -e ".source == \"relative-bind-mount\"" >/dev/null
+    echo "  curl + jq:  verified relative bind mount via http://${TARGET_HOST}:18080/"
+    TARGET_URL="http://${TARGET_HOST}:18080/" node -e "
       const { chromium } = require(\"playwright\");
       (async () => {
         const browser = await chromium.launch();
         const page = await browser.newPage();
-        await page.goto(\"http://host.docker.internal:18080/\");
+        await page.goto(process.env.TARGET_URL);
         const text = await page.textContent(\"body\");
         if (!text.includes(\"relative-bind-mount\")) throw new Error(\"Unexpected body: \" + text);
         console.log(\"  playwright: verified DOM ->\", text.trim());
@@ -427,9 +439,11 @@ cat <<EOF
 Launch copilot-pi on any project directory:
   $SCRIPT_DIR/run.sh ~/Projects/your-repo
 
-Useful options:
+Useful commands:
   $SCRIPT_DIR/run.sh -m ~/.shared/.env:ro ~/Projects/your-repo   # extra mirrored mount
-  $SCRIPT_DIR/run.sh --no-docker ~/Projects/your-repo            # edit-only (no Docker socket)
+  $SCRIPT_DIR/run.sh --no-docker ~/Projects/your-repo            # edit-only (no socket)
+  $SCRIPT_DIR/update.sh                                          # pull updates & latest pi (keeps SSO login)
+  $SCRIPT_DIR/uninstall.sh                                       # clean removal of all files & image
 
 Optional shell alias (add to ~/.zshrc):
   alias copilot-pi="$SCRIPT_DIR/run.sh"

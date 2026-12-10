@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
-# Launch the copilot-pi dev container on macOS with:
+# Launch the copilot-pi dev container on macOS (Docker or Podman) with:
 #   - Project repo mounted at its exact macOS host path (-v "$PROJECT_DIR:$PROJECT_DIR" -w "$PROJECT_DIR")
-#   - Host Docker socket mounted for Docker-out-of-Docker Compose validation (unless --no-docker)
+#   - Host Docker/Podman socket auto-detected and attached (unless --no-docker)
 #   - Optional extra mirrored host mounts (-m/--mount or COPILOT_PI_EXTRA_MOUNTS)
 #   - Persistent M365 auth cache mounted at /root/.config/opencode-m365
 #   - m365-proxy started automatically in the background on http://127.0.0.1:4141
 #
 # Usage:
 #   ./run.sh [options] [PROJECT_DIR] [-- <command...>]
-#
-# Options:
-#   -m, --mount <path[:ro]>  Mirror an extra host file/directory at the same path (repeatable)
-#       --no-docker          Do not mount the host Docker socket
-#   -h, --help               Show this help message
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
 
 usage() {
   cat <<'EOF'
@@ -22,13 +21,14 @@ Usage: ./run.sh [options] [PROJECT_DIR] [-- <command...>]
 Options:
   -m, --mount <path[:ro]>  Mount an extra host file or directory at its identical
                            macOS path (repeatable; append :ro for read-only)
-      --no-docker          Start without mounting /var/run/docker.sock
+      --no-docker          Start without mounting the host Docker/Podman socket
   -h, --help               Show this help message
 
 Environment overrides:
+  COPILOT_PI_CLI           Container CLI to use ("docker" or "podman", auto-detected)
   M365_CACHE_DIR           Host MSAL cache directory (default: ~/.m365-proxy-cache)
-  COPILOT_PI_IMAGE         Docker image name (default: copilot-pi)
-  COPILOT_PI_DOCKER_SOCKET Docker VM socket path (default: /var/run/docker.sock)
+  COPILOT_PI_IMAGE         Container image name (default: copilot-pi)
+  COPILOT_PI_DOCKER_SOCKET Override socket mount source path (auto-probed by default)
   COPILOT_PI_EXTRA_MOUNTS  Extra mirrored mounts separated by ';' or newlines
 
 Examples:
@@ -147,49 +147,55 @@ if [[ "$PROJECT_DIR" == "/" ]]; then
   exit 1
 fi
 
-if ! command -v docker >/dev/null 2>&1; then
-  echo "Error: docker CLI not found in PATH." >&2
+if ! CONTAINER_CLI="$(copilot_pi_detect_cli)"; then
+  echo "Error: neither 'docker' nor 'podman' found in PATH." >&2
   exit 1
 fi
-if ! docker info >/dev/null 2>&1; then
-  echo "Error: Docker daemon is not running or not reachable." >&2
-  echo "Start Docker Desktop, OrbStack, or Colima and retry." >&2
+if ! "$CONTAINER_CLI" info >/dev/null 2>&1; then
+  echo "Error: container engine ($CONTAINER_CLI) is not running or not reachable." >&2
+  echo "Start Docker Desktop, Podman Machine, OrbStack, or Colima and retry." >&2
   exit 1
 fi
 
-DOCKER_MOUNT_ARGS=()
-if [[ "$MOUNT_DOCKER" -eq 1 ]]; then
-  # /var/run/docker.sock is resolved inside the Linux VM across Docker Desktop,
-  # OrbStack, and Colima (even when no /var/run/docker.sock symlink exists on macOS).
-  DOCKER_SOCK="${COPILOT_PI_DOCKER_SOCKET:-/var/run/docker.sock}"
-  CONTEXT_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
-  if [[ -n "$CONTEXT_HOST" && "$CONTEXT_HOST" != unix://* && -z "${COPILOT_PI_DOCKER_SOCKET:-}" ]]; then
-    echo "Warning: active Docker context uses non-unix host ($CONTEXT_HOST); socket mount may not match." >&2
-  fi
-  DOCKER_MOUNT_ARGS=(-v "${DOCKER_SOCK}:/var/run/docker.sock")
+IMAGE_NAME="${COPILOT_PI_IMAGE:-copilot-pi}"
+if ! "$CONTAINER_CLI" image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
+  echo "Error: image '$IMAGE_NAME' is not built yet. Run ./setup.sh or ./update.sh first." >&2
+  exit 1
+fi
+
+# Warn if Dockerfile or pi-config/* changed since this image was built
+LOCAL_HASH="$(copilot_pi_config_hash "$SCRIPT_DIR")"
+IMAGE_HASH="$("$CONTAINER_CLI" image inspect --format '{{index .Config.Labels "copilot-pi.config-hash"}}' "$IMAGE_NAME" 2>/dev/null || true)"
+if [[ -n "$LOCAL_HASH" && "$LOCAL_HASH" != "unknown" && "$IMAGE_HASH" != "$LOCAL_HASH" ]]; then
+  echo "Note: repo config/Dockerfile changed since '$IMAGE_NAME' was built. Run $SCRIPT_DIR/update.sh to apply updates." >&2
 fi
 
 CACHE_DIR="${M365_CACHE_DIR:-$HOME/.m365-proxy-cache}"
 mkdir -p -m 700 "$CACHE_DIR"
 if [[ ! -f "$CACHE_DIR/msal-cache.json" ]]; then
-  echo "Note: $CACHE_DIR/msal-cache.json not found yet. Run ./auth-via-chrome.sh on macOS before using pi." >&2
+  echo "Note: $CACHE_DIR/msal-cache.json not found yet. Run $SCRIPT_DIR/auth-via-chrome.sh on macOS before using pi." >&2
 fi
 
-CHROME_BIN="${CHROMIUM_PATH:-}"
-if [[ -z "$CHROME_BIN" ]]; then
-  if [[ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
-    CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-  elif [[ -x "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
-    CHROME_BIN="$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-  fi
+DOCKER_MOUNT_ARGS=()
+SECURITY_ARGS=()
+if copilot_pi_is_podman "$CONTAINER_CLI"; then
+  # Podman Machine runs Fedora CoreOS with SELinux enforcing; disable label
+  # confinement so the container can access the mounted host socket/files.
+  SECURITY_ARGS=(--security-opt label=disable)
 fi
-if [[ -n "$CHROME_BIN" && -x "$CHROME_BIN" ]]; then
+
+if [[ "$MOUNT_DOCKER" -eq 1 ]]; then
+  DOCKER_SOCK="$(copilot_pi_resolve_docker_socket "$CONTAINER_CLI" "$IMAGE_NAME" "$CACHE_DIR" "${COPILOT_PI_REPROBE_DOCKER:-0}")"
+  DOCKER_MOUNT_ARGS=(-v "${DOCKER_SOCK}:/var/run/docker.sock")
+fi
+
+CHROME_BIN=""
+if CHROME_BIN="$(copilot_pi_find_chrome)"; then
   CHROME_MAJOR="$("$CHROME_BIN" --version | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 else
   CHROME_MAJOR="131"
 fi
 
-IMAGE_NAME="${COPILOT_PI_IMAGE:-copilot-pi}"
 CONTAINER_NAME="copilot-pi-$$"
 
 TTY_ARGS=(-i)
@@ -216,17 +222,23 @@ CONTAINER_ENTRYPOINT='
   echo "Workspace:  $PWD"
   echo "m365-proxy: http://127.0.0.1:4141 (logs: /tmp/m365-proxy.log)"
   if [ -S /var/run/docker.sock ]; then
-    echo "Docker:     host daemon attached (reach Compose services via http://host.docker.internal:<port>)"
+    if docker info >/dev/null 2>&1; then
+      echo "Docker CLI: connected (reach Compose services via http://host.docker.internal:<port>)"
+    else
+      echo "Docker CLI: socket mounted but unreachable (re-run with COPILOT_PI_REPROBE_DOCKER=1)"
+    fi
   else
-    echo "Docker:     disabled (--no-docker)"
+    echo "Docker CLI: disabled (--no-docker)"
   fi
+  echo "pi version: $(pi --version 2>/dev/null || echo unknown)"
   echo "Try:        pi -p \"List the files in this repo\""
   exec bash
 '
 
-exec docker run "${TTY_ARGS[@]}" --rm \
+exec "$CONTAINER_CLI" run "${TTY_ARGS[@]}" --rm \
   --name "$CONTAINER_NAME" \
   --label "managed-by=copilot-pi" \
+  ${SECURITY_ARGS[@]+"${SECURITY_ARGS[@]}"} \
   -v "$PROJECT_DIR:$PROJECT_DIR" \
   -w "$PROJECT_DIR" \
   ${DOCKER_MOUNT_ARGS[@]+"${DOCKER_MOUNT_ARGS[@]}"} \

@@ -3,8 +3,8 @@
 You are running inside the `copilot-pi` Docker container on macOS. The target project is mounted at its **exact macOS host path** (`$PWD`), and the host Docker socket may be attached (Docker-out-of-Docker).
 
 ## Sibling Container Networking
-- Containers started with `docker compose` run as **siblings** on the macOS Docker daemon, not inside this container's network namespace.
-- Reach published app ports via `http://host.docker.internal:<port>` — **never** `http://localhost:<port>` or `http://127.0.0.1:<port>`.
+- Containers started with `docker compose` run as **siblings** on the macOS Docker/Podman engine, not inside this container's network namespace.
+- Reach published app ports via `http://host.docker.internal:<port>` (or `http://host.containers.internal:<port>` on Podman if needed) — **never** `http://localhost:<port>` or `http://127.0.0.1:<port>`.
 - `http://127.0.0.1:4141` is reserved for the local `m365-proxy` running inside this container.
 - When giving URLs for the user to open on macOS, give `http://localhost:<port>`; when running checks yourself inside this container, use `http://host.docker.internal:<port>`.
 
