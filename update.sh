@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Update an existing copilot-pi installation on macOS (Docker or Podman)
-# without losing your ~/.m365-proxy-cache/msal-cache.json SSO login.
+# Update an existing copilot-pi installation on macOS (Podman or Docker)
+# without losing ~/.m365-proxy-cache/msal-cache.json or pi session history.
 #
 # Usage:
-#   ./update.sh                  # git pull + update pi to latest + apply config/Dockerfile changes
+#   ./update.sh                  # git pull + update pi to latest + refresh host extraction & proxy
 #   ./update.sh --proxy          # also pull latest m365-copilot-proxy upstream
 #   ./update.sh --pi 1.9.0       # pin a specific @earendil-works/pi-coding-agent version
 #   ./update.sh --full           # full --no-cache rebuild
@@ -16,25 +16,25 @@ source "$SCRIPT_DIR/lib/common.sh"
 
 IMAGE_NAME="${COPILOT_PI_IMAGE:-copilot-pi}"
 CACHE_DIR="${M365_CACHE_DIR:-$HOME/.m365-proxy-cache}"
+PROXY_PORT="${M365_PROXY_PORT:-4141}"
 
 DO_PULL=1
 UPDATE_PROXY=0
 FULL_REBUILD=0
 PI_VERSION="latest"
-SKIP_SOCKET_PROBE=0
 
 usage() {
   cat <<'EOF'
 Usage: ./update.sh [options]
 
-Updates an existing copilot-pi installation while preserving ~/.m365-proxy-cache.
+Updates copilot-pi (image, extracted .host-pi/, and m365-proxy container)
+while preserving ~/.m365-proxy-cache/msal-cache.json and pi sessions.
 
 Options:
       --pi <version>   Install a specific @earendil-works/pi-coding-agent version (default: latest)
       --proxy          Also refresh m365-copilot-proxy from upstream
-      --full           Full --no-cache image rebuild (apt, Playwright, proxy, pi)
+      --full           Full --no-cache image rebuild
       --no-pull        Skip 'git pull --ff-only' (rebuild from local checkout)
-      --no-socket      Skip Docker/Podman socket reachability re-probe
   -h, --help           Show this help message
 EOF
 }
@@ -66,10 +66,6 @@ while [[ $# -gt 0 ]]; do
       DO_PULL=0
       shift
       ;;
-    --no-socket)
-      SKIP_SOCKET_PROBE=1
-      shift
-      ;;
     -h|--help)
       usage
       exit 0
@@ -88,14 +84,19 @@ if ! CONTAINER_CLI="$(copilot_pi_detect_cli)"; then
 fi
 if ! "$CONTAINER_CLI" info >/dev/null 2>&1; then
   echo "Error: container engine ($CONTAINER_CLI) is not running or not reachable." >&2
-  echo "Start Docker Desktop, Podman Machine, OrbStack, or Colima and retry." >&2
+  echo "Start Podman Machine, Docker Desktop, OrbStack, or Colima and retry." >&2
+  exit 1
+fi
+if ! NODE_BIN="$(copilot_pi_find_node)"; then
+  echo "Error: host Node.js >= 22.19.0 not found." >&2
   exit 1
 fi
 
 OLD_REV="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-OLD_PI="<not installed>"
-if "$CONTAINER_CLI" image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
-  OLD_PI="$("$CONTAINER_CLI" run --rm --entrypoint "" "$IMAGE_NAME" pi --version 2>/dev/null | awk 'NF {last=$0} END {print last}' || true)"
+OLD_PI="<not extracted>"
+PI_ENTRY="$SCRIPT_DIR/.host-pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+if [[ -f "$PI_ENTRY" ]]; then
+  OLD_PI="$("$NODE_BIN" "$PI_ENTRY" --version 2>/dev/null | awk 'NF {last=$0} END {print last}' || true)"
   [[ -z "$OLD_PI" ]] && OLD_PI="unknown"
 fi
 
@@ -132,24 +133,24 @@ fi
 echo "==> Rebuilding '$IMAGE_NAME' via $CONTAINER_CLI (pi@${PI_VERSION})..."
 "$CONTAINER_CLI" build "${BUILD_ARGS[@]}" -t "$IMAGE_NAME" "$SCRIPT_DIR"
 
-# Keep .host-proxy clean if proxy layer was rebuilt (auth-via-chrome.sh also auto-syncs via .image-id)
+echo "==> Syncing extracted host pi (.host-pi/)..."
+copilot_pi_extract_from_image \
+  "$CONTAINER_CLI" \
+  "$IMAGE_NAME" \
+  "/opt/pi" \
+  "$SCRIPT_DIR/.host-pi" \
+  "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+
 if [[ "$UPDATE_PROXY" -eq 1 && -d "$SCRIPT_DIR/.host-proxy" ]]; then
   rm -rf "$SCRIPT_DIR/.host-proxy"
 fi
 
-NEW_PI="$("$CONTAINER_CLI" run --rm --entrypoint "" "$IMAGE_NAME" pi --version 2>/dev/null | awk 'NF {last=$0} END {print last}' || true)"
-[[ -z "$NEW_PI" ]] && NEW_PI="unknown"
+echo "==> Restarting m365-proxy container on http://127.0.0.1:${PROXY_PORT}..."
+copilot_pi_ensure_proxy "$CONTAINER_CLI" "$IMAGE_NAME" "$CACHE_DIR" "$PROXY_PORT"
+copilot_pi_sync_agent_config "$SCRIPT_DIR" "$CACHE_DIR/pi-agent" "$PROXY_PORT"
 
-SOCKET_STATUS="skipped"
-if [[ "$SKIP_SOCKET_PROBE" -eq 0 ]]; then
-  echo "==> Verifying host container socket access from inside '$IMAGE_NAME'..."
-  mkdir -p -m 700 "$CACHE_DIR"
-  if RESOLVED_SOCK="$(copilot_pi_resolve_docker_socket "$CONTAINER_CLI" "$IMAGE_NAME" "$CACHE_DIR" 1)"; then
-    SOCKET_STATUS="OK ($RESOLVED_SOCK)"
-  else
-    SOCKET_STATUS="FAILED (see diagnostic above; you can still run with --no-docker)"
-  fi
-fi
+NEW_PI="$("$NODE_BIN" "$PI_ENTRY" --version 2>/dev/null | awk 'NF {last=$0} END {print last}' || true)"
+[[ -z "$NEW_PI" ]] && NEW_PI="unknown"
 
 ENGINE_DESC="$CONTAINER_CLI"
 if copilot_pi_is_podman "$CONTAINER_CLI" && [[ "$CONTAINER_CLI" != "podman" ]]; then
@@ -161,17 +162,9 @@ echo "Update complete!"
 echo "  Engine:     $ENGINE_DESC"
 echo "  Repo rev:   $OLD_REV -> $NEW_REV"
 echo "  pi version: $OLD_PI -> $NEW_PI"
-echo "  Socket:     $SOCKET_STATUS"
+echo "  m365-proxy: healthy on http://127.0.0.1:${PROXY_PORT}"
 if [[ -f "$CACHE_DIR/msal-cache.json" ]]; then
   echo "  Auth cache: preserved ($CACHE_DIR/msal-cache.json)"
 else
   echo "  Auth cache: not found yet (run ./auth-via-chrome.sh to sign in)"
-fi
-
-RUNNING="$("$CONTAINER_CLI" ps --filter "label=managed-by=copilot-pi" --format '{{.Names}}' 2>/dev/null || true)"
-if [[ -n "$RUNNING" ]]; then
-  echo ""
-  echo "Note: running copilot-pi container(s) still use the previous image:"
-  printf '%s\n' "$RUNNING" | sed 's/^/  - /'
-  echo "Exit and relaunch with ./run.sh to use the updated image."
 fi

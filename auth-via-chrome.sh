@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One-time interactive sign-in using your macOS Google Chrome browser.
 # Saves the MSAL refresh token cache to $HOME/.m365-proxy-cache/msal-cache.json,
-# which the container mounts at /root/.config/opencode-m365 so tokens refresh
-# silently inside the container without needing a GUI or stored password.
+# which the m365-proxy container mounts at /root/.config/opencode-m365 so tokens
+# refresh silently without needing a GUI or stored password.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
@@ -18,24 +18,12 @@ if ! CONTAINER_CLI="$(copilot_pi_detect_cli)"; then
   exit 1
 fi
 
-# Extract built proxy core from the container image, automatically re-extracting
-# whenever the image ID changes after a rebuild/update.
-CURRENT_IMAGE_ID="$("$CONTAINER_CLI" image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null || true)"
-EXTRACTED_IMAGE_ID=""
-if [[ -f "$SCRIPT_DIR/.host-proxy/.image-id" ]]; then
-  EXTRACTED_IMAGE_ID="$(cat "$SCRIPT_DIR/.host-proxy/.image-id" 2>/dev/null || true)"
-fi
-
-if [[ ! -d "$SCRIPT_DIR/.host-proxy/packages/core/dist" || ( -n "$CURRENT_IMAGE_ID" && "$EXTRACTED_IMAGE_ID" != "$CURRENT_IMAGE_ID" ) ]]; then
-  echo "Extracting proxy core from '$IMAGE_NAME' image (via $CONTAINER_CLI)..."
-  CID="$("$CONTAINER_CLI" create "$IMAGE_NAME")"
-  rm -rf "$SCRIPT_DIR/.host-proxy"
-  "$CONTAINER_CLI" cp "$CID:/opt/proxy" "$SCRIPT_DIR/.host-proxy"
-  "$CONTAINER_CLI" rm "$CID" >/dev/null
-  if [[ -n "$CURRENT_IMAGE_ID" ]]; then
-    printf '%s\n' "$CURRENT_IMAGE_ID" > "$SCRIPT_DIR/.host-proxy/.image-id"
-  fi
-fi
+copilot_pi_extract_from_image \
+  "$CONTAINER_CLI" \
+  "$IMAGE_NAME" \
+  "/opt/proxy" \
+  "$SCRIPT_DIR/.host-proxy" \
+  "packages/core/dist/index.mjs"
 
 CHROME_BIN=""
 if ! CHROME_BIN="$(copilot_pi_find_chrome)"; then
@@ -45,10 +33,9 @@ if ! CHROME_BIN="$(copilot_pi_find_chrome)"; then
 fi
 
 CHROME_MAJOR="$("$CHROME_BIN" --version | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
-NODE_BIN="$(command -v node || echo "$HOME/.local/bin/node")"
-if [[ ! -x "$NODE_BIN" ]]; then
-  echo "Node.js (v22+) not found in PATH or $HOME/.local/bin/node." >&2
-  echo "Install Node.js 22+ on the host (e.g. via nvm/fnm/homebrew) and retry." >&2
+if ! NODE_BIN="$(copilot_pi_find_node)"; then
+  echo "Node.js (>= 22.19.0) not found in PATH, ~/.local/bin/node, nvm, fnm, or Homebrew." >&2
+  echo "Install user-space Node.js 22+ on macOS (no admin needed) and retry." >&2
   exit 1
 fi
 

@@ -1,5 +1,6 @@
 # Local runtime artifacts & sensitive caches (never commit)
 .host-proxy/
+.host-pi/
 .DS_Store
 *.log
 *.p12

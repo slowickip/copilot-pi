@@ -1,7 +1,9 @@
 # Shared Bash 3.2-compatible helpers for copilot-pi macOS scripts.
-# Supports Docker Desktop (with or without admin), OrbStack, Colima,
-# Rancher Desktop, and Podman (Podman Desktop / Podman Machine, both via
-# `podman` directly and via the `docker` CLI pointed at Podman).
+# Architecture:
+#   - m365-proxy runs inside a lightweight node:24-slim container (Docker or Podman)
+#     publishing only 127.0.0.1:4141 on macOS loopback.
+#   - pi (@earendil-works/pi-coding-agent) is extracted from that image into .host-pi/
+#     and runs natively on macOS using user-space Node.js (zero admin privileges).
 
 # Detect container CLI on macOS host ("docker" or "podman").
 # Override with COPILOT_PI_CLI=podman or COPILOT_PI_CLI=docker.
@@ -15,7 +17,6 @@ copilot_pi_detect_cli() {
     return 1
   fi
 
-  # Prefer whichever engine is currently reachable, checking docker then podman
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     printf 'docker\n'
     return 0
@@ -24,7 +25,6 @@ copilot_pi_detect_cli() {
     printf 'podman\n'
     return 0
   fi
-  # Neither daemon is running yet; report whichever binary is installed
   if command -v docker >/dev/null 2>&1; then
     printf 'docker\n'
     return 0
@@ -36,8 +36,7 @@ copilot_pi_detect_cli() {
   return 1
 }
 
-# Returns 0 if the active container engine is Podman (either direct `podman` CLI
-# OR the official `docker` CLI pointed at Podman Desktop / Podman Machine).
+# Returns 0 if the active container engine is Podman (direct CLI or docker shim).
 copilot_pi_is_podman() {
   local cli="$1"
   if [[ "$cli" == "podman" ]]; then
@@ -65,15 +64,13 @@ copilot_pi_is_podman() {
   return 1
 }
 
-# Compute a deterministic hash of files baked into the container image so run.sh
-# can warn if the repo was updated via git pull without rebuilding the image.
+# Compute a deterministic hash of files baked into the container image.
 copilot_pi_config_hash() {
   local repo_dir="$1"
   local files=(
     "$repo_dir/Dockerfile"
     "$repo_dir/pi-config/models.json"
     "$repo_dir/pi-config/settings.json"
-    "$repo_dir/pi-config/AGENTS.md"
   )
   local existing=()
   local f
@@ -114,162 +111,180 @@ copilot_pi_find_chrome() {
   return 1
 }
 
-# Resolve the Docker/Podman API socket mount source that actually works inside
-# the container for the active macOS runtime.
-#
-# Args:
-#   $1: container CLI ("docker" or "podman")
-#   $2: image name (e.g. copilot-pi)
-#   $3: cache dir  (e.g. ~/.m365-proxy-cache)
-#   $4: force reprobe ("1" to ignore cache, default "0")
-#
-# Prints the verified mount source path to stdout. Returns non-zero if none works.
-copilot_pi_resolve_docker_socket() {
-  local cli="$1"
-  local image_name="$2"
-  local cache_dir="$3"
-  local force_reprobe="${4:-0}"
+# Returns 0 if node binary at $1 is >= 22.19.0 (required by pi 1.9+).
+copilot_pi_node_ok() {
+  local bin="$1"
+  [[ -x "$bin" ]] || return 1
+  "$bin" -e '
+    const [maj, min] = process.versions.node.split(".").map(Number);
+    process.exit((maj > 22 || (maj === 22 && min >= 19)) ? 0 : 1);
+  ' >/dev/null 2>&1
+}
 
-  if [[ -n "${COPILOT_PI_DOCKER_SOCKET:-}" ]]; then
-    printf '%s\n' "$COPILOT_PI_DOCKER_SOCKET"
+# Find user-space Node.js >= 22.19.0 on macOS (no admin required).
+copilot_pi_find_node() {
+  local candidate
+  if [[ -n "${COPILOT_PI_NODE:-}" ]] && copilot_pi_node_ok "$COPILOT_PI_NODE"; then
+    printf '%s\n' "$COPILOT_PI_NODE"
     return 0
   fi
-
-  local is_podman=0
-  local sec_args=()
-  if copilot_pi_is_podman "$cli"; then
-    is_podman=1
-    sec_args=(--security-opt label=disable)
-  fi
-
-  local active_ctx="" active_host="" podman_remote_sock="" podman_machine_sock=""
-  if [[ "$is_podman" -eq 1 ]]; then
-    active_ctx="podman"
-    active_host="${DOCKER_HOST:-${CONTAINER_HOST:-}}"
-    if command -v podman >/dev/null 2>&1; then
-      podman_remote_sock="$(podman info --format '{{.Host.RemoteSocket.Path}}' 2>/dev/null || true)"
-      podman_machine_sock="$(podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}' 2>/dev/null || true)"
-    fi
-  else
-    active_ctx="$("$cli" context inspect --format '{{.Name}}' 2>/dev/null || echo default)"
-    active_host="${DOCKER_HOST:-$("$cli" context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}"
-  fi
-
-  local cache_key="${cli}|${is_podman}|${active_ctx}|${active_host}|${podman_remote_sock}|${podman_machine_sock}"
-  local cache_file="${cache_dir}/docker-socket.cache"
-
-  if [[ "$force_reprobe" != "1" && -f "$cache_file" ]]; then
-    local cached_key cached_sock
-    cached_key="$(sed -n '1p' "$cache_file" 2>/dev/null || true)"
-    cached_sock="$(sed -n '2p' "$cache_file" 2>/dev/null || true)"
-    if [[ "$cached_key" == "$cache_key" && -n "$cached_sock" ]]; then
-      printf '%s\n' "$cached_sock"
+  if command -v node >/dev/null 2>&1; then
+    candidate="$(command -v node)"
+    if copilot_pi_node_ok "$candidate"; then
+      printf '%s\n' "$candidate"
       return 0
     fi
   fi
-
-  local candidates=()
-  add_candidate() {
-    local cand="$1"
-    [[ -z "$cand" ]] && return 0
-    cand="${cand#unix://}"
-    local existing
-    for existing in ${candidates[@]+"${candidates[@]}"}; do
-      if [[ "$existing" == "$cand" ]]; then
+  for candidate in \
+    "$HOME/.local/bin/node" \
+    "/opt/homebrew/bin/node" \
+    "/usr/local/bin/node"
+  do
+    if copilot_pi_node_ok "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  if [[ -d "$HOME/.nvm/versions/node" ]]; then
+    local nvm_node
+    for nvm_node in $(ls -1d "$HOME/.nvm/versions/node"/v*/bin/node 2>/dev/null | sort -Vr); do
+      if copilot_pi_node_ok "$nvm_node"; then
+        printf '%s\n' "$nvm_node"
         return 0
       fi
     done
-    candidates+=("$cand")
-  }
-
-  if [[ "$is_podman" -eq 1 ]]; then
-    # Podman Machine on macOS runs a Linux VM (rootless or rootful). Try the
-    # in-VM socket paths first, then macOS forwarded socket and compat paths.
-    add_candidate "$podman_remote_sock"
-    add_candidate "/run/user/501/podman/podman.sock"
-    add_candidate "/run/user/1000/podman/podman.sock"
-    add_candidate "/run/podman/podman.sock"
-    add_candidate "/run/user/$(id -u)/podman/podman.sock"
-    add_candidate "$podman_machine_sock"
-    add_candidate "$active_host"
-    add_candidate "/var/run/docker.sock"
-  else
-    local host_sock=""
-    if [[ "$active_host" == unix://* ]]; then
-      host_sock="${active_host#unix://}"
-    fi
-    case "$host_sock" in
-      */.docker/run/docker.sock)
-        # Docker Desktop: prefer user socket first (works even when "Allow the
-        # default Docker socket to be used" is OFF on no-admin Macs).
-        add_candidate "$host_sock"
-        add_candidate "/var/run/docker.sock"
-        ;;
-      */.colima/*|*/.rd/*|*/.orbstack/*)
-        # Lima/VM-based runtimes usually expose /var/run/docker.sock inside the VM.
-        add_candidate "/var/run/docker.sock"
-        add_candidate "$host_sock"
-        ;;
-      *)
-        add_candidate "$host_sock"
-        add_candidate "/var/run/docker.sock"
-        if [[ -S "$HOME/.docker/run/docker.sock" ]]; then
-          add_candidate "$HOME/.docker/run/docker.sock"
-        fi
-        ;;
-    esac
   fi
-
-  probe_candidate() {
-    local cand="$1"
-    # Mount to /run/docker.sock (real dir in Ubuntu; /var/run is a symlink -> /run)
-    "$cli" run --rm --entrypoint "" \
-      ${sec_args[@]+"${sec_args[@]}"} \
-      -v "${cand}:/run/docker.sock" \
-      "$image_name" \
-      bash -c 'test -S /var/run/docker.sock && docker info >/dev/null 2>&1' 2>&1
-  }
-
-  local cand probe_out
-  local failures=()
-  for cand in ${candidates[@]+"${candidates[@]}"}; do
-    if probe_out="$(probe_candidate "$cand")"; then
-      mkdir -p -m 700 "$cache_dir"
-      printf '%s\n%s\n' "$cache_key" "$cand" > "$cache_file"
-      printf '%s\n' "$cand"
-      return 0
-    fi
-    failures+=("${cand} => $(printf '%s' "$probe_out" | tr '\n' ' ' | cut -c1-160)")
-  done
-
-  # Last-resort Podman VM lookup via `podman machine ssh` (in case VM uses an unusual UID)
-  if [[ "$is_podman" -eq 1 ]] && command -v podman >/dev/null 2>&1; then
-    local ssh_sock
-    ssh_sock="$(podman machine ssh 'echo "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock"' 2>/dev/null | tr -d '\r' | tail -n 1 || true)"
-    if [[ -n "$ssh_sock" ]]; then
-      if probe_out="$(probe_candidate "$ssh_sock")"; then
-        mkdir -p -m 700 "$cache_dir"
-        printf '%s\n%s\n' "$cache_key" "$ssh_sock" > "$cache_file"
-        printf '%s\n' "$ssh_sock"
+  if [[ -d "$HOME/.local/share/fnm/node-versions" ]]; then
+    local fnm_node
+    for fnm_node in $(ls -1d "$HOME/.local/share/fnm/node-versions"/v*/installation/bin/node 2>/dev/null | sort -Vr); do
+      if copilot_pi_node_ok "$fnm_node"; then
+        printf '%s\n' "$fnm_node"
         return 0
       fi
-      failures+=("${ssh_sock} (via podman machine ssh) => $(printf '%s' "$probe_out" | tr '\n' ' ' | cut -c1-160)")
+    done
+  fi
+  return 1
+}
+
+# Extract a directory from the container image onto the macOS host, automatically
+# refreshing it whenever the built image ID changes.
+# Args: $1=cli $2=image $3=src_path_in_image $4=dest_dir_on_host $5=required_rel_file
+copilot_pi_extract_from_image() {
+  local cli="$1"
+  local image_name="$2"
+  local src_path="$3"
+  local dest_dir="$4"
+  local required_rel="$5"
+
+  local current_id extracted_id=""
+  current_id="$("$cli" image inspect --format '{{.Id}}' "$image_name" 2>/dev/null || true)"
+  if [[ -f "$dest_dir/.image-id" ]]; then
+    extracted_id="$(cat "$dest_dir/.image-id" 2>/dev/null || true)"
+  fi
+
+  if [[ ! -e "$dest_dir/$required_rel" || ( -n "$current_id" && "$extracted_id" != "$current_id" ) ]]; then
+    echo "Extracting $(basename "$dest_dir") from '$image_name' image (via $cli)..." >&2
+    local cid
+    cid="$("$cli" create "$image_name")"
+    rm -rf "$dest_dir"
+    "$cli" cp "${cid}:${src_path}" "$dest_dir"
+    "$cli" rm "$cid" >/dev/null
+    if [[ -n "$current_id" ]]; then
+      printf '%s\n' "$current_id" > "$dest_dir/.image-id"
+    fi
+  fi
+}
+
+# Sync pi's models.json and settings.json into the host agent dir (preserving sessions).
+copilot_pi_sync_agent_config() {
+  local repo_dir="$1"
+  local agent_dir="$2"
+  local port="${3:-4141}"
+
+  mkdir -p -m 700 "$agent_dir"
+  if [[ "$port" == "4141" ]]; then
+    cp "$repo_dir/pi-config/models.json" "$agent_dir/models.json"
+  else
+    sed "s|http://127.0.0.1:4141/v1|http://127.0.0.1:${port}/v1|g" \
+      "$repo_dir/pi-config/models.json" > "$agent_dir/models.json"
+  fi
+  cp "$repo_dir/pi-config/settings.json" "$agent_dir/settings.json"
+}
+
+# Ensure the lightweight m365-proxy background container is running and healthy
+# on http://127.0.0.1:<port> (restarts automatically if the image was updated).
+copilot_pi_ensure_proxy() {
+  local cli="$1"
+  local image_name="$2"
+  local cache_dir="$3"
+  local port="${4:-4141}"
+  local container_name="${COPILOT_PI_PROXY_NAME:-copilot-pi-proxy}"
+
+  mkdir -p -m 700 "$cache_dir"
+
+  local target_img_id running_img_id running_state
+  target_img_id="$("$cli" image inspect --format '{{.Id}}' "$image_name" 2>/dev/null || true)"
+  running_state="$("$cli" inspect --format '{{.State.Running}}' "$container_name" 2>/dev/null || echo "missing")"
+  running_img_id="$("$cli" inspect --format '{{.Image}}' "$container_name" 2>/dev/null || true)"
+
+  if [[ "$running_state" == "true" && ( -z "$target_img_id" || "$running_img_id" == "$target_img_id" ) ]]; then
+    if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+      return 0
     fi
   fi
 
-  echo "Error: could not reach the host container daemon from inside '$image_name'." >&2
-  echo "  CLI / engine:     $cli (podman=$is_podman)" >&2
-  echo "  Active context:   $active_ctx" >&2
-  echo "  Active host:      ${active_host:-<unset>}" >&2
-  if [[ "$is_podman" -eq 1 ]]; then
-    echo "  Podman VM sock:   ${podman_remote_sock:-<unknown>}" >&2
-    echo "  Podman host sock: ${podman_machine_sock:-<unknown>}" >&2
+  # Remove stale/stopped/outdated proxy container if present
+  if [[ "$running_state" != "missing" ]]; then
+    "$cli" rm -f "$container_name" >/dev/null 2>&1 || true
   fi
-  echo "  Candidates tried:" >&2
-  local f
-  for f in ${failures[@]+"${failures[@]}"}; do
-    echo "    - $f" >&2
+
+  local sec_args=()
+  if copilot_pi_is_podman "$cli"; then
+    sec_args=(--security-opt label=disable)
+  fi
+
+  local chrome_bin chrome_major="131"
+  if chrome_bin="$(copilot_pi_find_chrome)"; then
+    chrome_major="$("$chrome_bin" --version | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+  fi
+
+  "$cli" run -d \
+    --name "$container_name" \
+    --label "managed-by=copilot-pi" \
+    --restart unless-stopped \
+    ${sec_args[@]+"${sec_args[@]}"} \
+    -p "127.0.0.1:${port}:4141" \
+    -v "${cache_dir}:/root/.config/opencode-m365" \
+    -e HOST=0.0.0.0 \
+    -e M365_AVOID_THROTTLING=1 \
+    -e M365_DEBUG=1 \
+    -e M365_LOGIN_UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome_major}.0.0.0 Safari/537.36" \
+    "$image_name" >/dev/null
+
+  local ready=0
+  for _ in $(seq 1 40); do
+    if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.25
   done
-  echo "Tip: set COPILOT_PI_DOCKER_SOCKET=/path/to/socket or pass --no-docker." >&2
-  return 1
+
+  if [[ "$ready" -ne 1 ]]; then
+    echo "Error: m365-proxy did not pass http://127.0.0.1:${port}/health within 10s." >&2
+    echo "Recent container logs:" >&2
+    "$cli" logs --tail 30 "$container_name" >&2 || true
+    return 1
+  fi
+}
+
+copilot_pi_stop_proxy() {
+  local cli="$1"
+  local container_name="${COPILOT_PI_PROXY_NAME:-copilot-pi-proxy}"
+  if "$cli" inspect "$container_name" >/dev/null 2>&1; then
+    "$cli" rm -f "$container_name" >/dev/null 2>&1 || true
+    echo "Stopped proxy container '$container_name'."
+  else
+    echo "Proxy container '$container_name' is not running."
+  fi
 }
