@@ -151,9 +151,14 @@ if [[ "$SKIP_SOCKET_PROBE" -eq 0 ]]; then
   fi
 fi
 
+ENGINE_DESC="$CONTAINER_CLI"
+if copilot_pi_is_podman "$CONTAINER_CLI" && [[ "$CONTAINER_CLI" != "podman" ]]; then
+  ENGINE_DESC="${CONTAINER_CLI} (Podman backend)"
+fi
+
 echo ""
 echo "Update complete!"
-echo "  Engine:     $CONTAINER_CLI"
+echo "  Engine:     $ENGINE_DESC"
 echo "  Repo rev:   $OLD_REV -> $NEW_REV"
 echo "  pi version: $OLD_PI -> $NEW_PI"
 echo "  Socket:     $SOCKET_STATUS"

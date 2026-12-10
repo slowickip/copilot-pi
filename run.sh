@@ -186,7 +186,8 @@ fi
 
 if [[ "$MOUNT_DOCKER" -eq 1 ]]; then
   DOCKER_SOCK="$(copilot_pi_resolve_docker_socket "$CONTAINER_CLI" "$IMAGE_NAME" "$CACHE_DIR" "${COPILOT_PI_REPROBE_DOCKER:-0}")"
-  DOCKER_MOUNT_ARGS=(-v "${DOCKER_SOCK}:/var/run/docker.sock")
+  # Mount to /run/docker.sock (real dir in Ubuntu; /var/run -> /run symlink exposes /var/run/docker.sock)
+  DOCKER_MOUNT_ARGS=(-v "${DOCKER_SOCK}:/run/docker.sock")
 fi
 
 CHROME_BIN=""

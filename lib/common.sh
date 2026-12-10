@@ -1,6 +1,7 @@
 # Shared Bash 3.2-compatible helpers for copilot-pi macOS scripts.
 # Supports Docker Desktop (with or without admin), OrbStack, Colima,
-# Rancher Desktop, and Podman (Podman Desktop / Podman Machine).
+# Rancher Desktop, and Podman (Podman Desktop / Podman Machine, both via
+# `podman` directly and via the `docker` CLI pointed at Podman).
 
 # Detect container CLI on macOS host ("docker" or "podman").
 # Override with COPILOT_PI_CLI=podman or COPILOT_PI_CLI=docker.
@@ -36,7 +37,7 @@ copilot_pi_detect_cli() {
 }
 
 # Returns 0 if the active container engine is Podman (either direct `podman` CLI
-# or a `docker` shim backed by Podman Desktop / podman-docker).
+# OR the official `docker` CLI pointed at Podman Desktop / Podman Machine).
 copilot_pi_is_podman() {
   local cli="$1"
   if [[ "$cli" == "podman" ]]; then
@@ -45,13 +46,26 @@ copilot_pi_is_podman() {
   if "$cli" --version 2>&1 | grep -qi "podman"; then
     return 0
   fi
-  if "$cli" info 2>&1 | grep -qiE "podman|apiversion:.*podman|ociRuntime:.*crun"; then
+  if "$cli" version 2>&1 | grep -qi "podman"; then
+    return 0
+  fi
+  local info_probe
+  info_probe="$("$cli" info --format '{{.DockerRootDir}} {{.DefaultRuntime}} {{.Name}} {{.OperatingSystem}}' 2>/dev/null || true)"
+  if printf '%s\n' "$info_probe" | grep -qiE "podman|containers/storage|(^| )crun( |$)"; then
+    return 0
+  fi
+  local srv_ver
+  srv_ver="$("$cli" info --format '{{.ServerVersion}}' 2>/dev/null || true)"
+  case "$srv_ver" in
+    4.*|5.*|6.*) return 0 ;;
+  esac
+  if "$cli" info 2>&1 | grep -qiE "podman|containers/storage|ociRuntime:.*crun|Default Runtime:.*crun"; then
     return 0
   fi
   return 1
 }
 
-# Compute a deterministic hash of files baked into the Docker image so run.sh
+# Compute a deterministic hash of files baked into the container image so run.sh
 # can warn if the repo was updated via git pull without rebuilding the image.
 copilot_pi_config_hash() {
   local repo_dir="$1"
@@ -132,8 +146,10 @@ copilot_pi_resolve_docker_socket() {
   if [[ "$is_podman" -eq 1 ]]; then
     active_ctx="podman"
     active_host="${DOCKER_HOST:-${CONTAINER_HOST:-}}"
-    podman_remote_sock="$(podman info --format '{{.Host.RemoteSocket.Path}}' 2>/dev/null || "$cli" info --format '{{.Host.RemoteSocket.Path}}' 2>/dev/null || true)"
-    podman_machine_sock="$(podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}' 2>/dev/null || true)"
+    if command -v podman >/dev/null 2>&1; then
+      podman_remote_sock="$(podman info --format '{{.Host.RemoteSocket.Path}}' 2>/dev/null || true)"
+      podman_machine_sock="$(podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}' 2>/dev/null || true)"
+    fi
   else
     active_ctx="$("$cli" context inspect --format '{{.Name}}' 2>/dev/null || echo default)"
     active_host="${DOCKER_HOST:-$("$cli" context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}"
@@ -167,13 +183,13 @@ copilot_pi_resolve_docker_socket() {
   }
 
   if [[ "$is_podman" -eq 1 ]]; then
-    # Podman Machine on macOS: try in-VM RemoteSocket.Path first (e.g.
-    # /run/user/501/podman/podman.sock or /run/podman/podman.sock), then
-    # common VM paths, then macOS forwarded socket and Docker compat path.
+    # Podman Machine on macOS runs a Linux VM (rootless or rootful). Try the
+    # in-VM socket paths first, then macOS forwarded socket and compat paths.
     add_candidate "$podman_remote_sock"
-    add_candidate "/run/podman/podman.sock"
     add_candidate "/run/user/501/podman/podman.sock"
     add_candidate "/run/user/1000/podman/podman.sock"
+    add_candidate "/run/podman/podman.sock"
+    add_candidate "/run/user/$(id -u)/podman/podman.sock"
     add_candidate "$podman_machine_sock"
     add_candidate "$active_host"
     add_candidate "/var/run/docker.sock"
@@ -204,42 +220,56 @@ copilot_pi_resolve_docker_socket() {
     esac
   fi
 
-  local cand last_cand=""
-  for cand in ${candidates[@]+"${candidates[@]}"}; do
-    last_cand="$cand"
-    if "$cli" run --rm --entrypoint "" \
+  probe_candidate() {
+    local cand="$1"
+    # Mount to /run/docker.sock (real dir in Ubuntu; /var/run is a symlink -> /run)
+    "$cli" run --rm --entrypoint "" \
       ${sec_args[@]+"${sec_args[@]}"} \
-      -v "${cand}:/var/run/docker.sock" \
+      -v "${cand}:/run/docker.sock" \
       "$image_name" \
-      bash -c 'test -S /var/run/docker.sock && docker info >/dev/null 2>&1' >/dev/null 2>&1
-    then
+      bash -c 'test -S /var/run/docker.sock && docker info >/dev/null 2>&1' 2>&1
+  }
+
+  local cand probe_out
+  local failures=()
+  for cand in ${candidates[@]+"${candidates[@]}"}; do
+    if probe_out="$(probe_candidate "$cand")"; then
       mkdir -p -m 700 "$cache_dir"
       printf '%s\n%s\n' "$cache_key" "$cand" > "$cache_file"
       printf '%s\n' "$cand"
       return 0
     fi
+    failures+=("${cand} => $(printf '%s' "$probe_out" | tr '\n' ' ' | cut -c1-160)")
   done
 
+  # Last-resort Podman VM lookup via `podman machine ssh` (in case VM uses an unusual UID)
+  if [[ "$is_podman" -eq 1 ]] && command -v podman >/dev/null 2>&1; then
+    local ssh_sock
+    ssh_sock="$(podman machine ssh 'echo "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock"' 2>/dev/null | tr -d '\r' | tail -n 1 || true)"
+    if [[ -n "$ssh_sock" ]]; then
+      if probe_out="$(probe_candidate "$ssh_sock")"; then
+        mkdir -p -m 700 "$cache_dir"
+        printf '%s\n%s\n' "$cache_key" "$ssh_sock" > "$cache_file"
+        printf '%s\n' "$ssh_sock"
+        return 0
+      fi
+      failures+=("${ssh_sock} (via podman machine ssh) => $(printf '%s' "$probe_out" | tr '\n' ' ' | cut -c1-160)")
+    fi
+  fi
+
   echo "Error: could not reach the host container daemon from inside '$image_name'." >&2
-  echo "  CLI / engine:    $cli (podman=$is_podman)" >&2
-  echo "  Active context:  $active_ctx" >&2
-  echo "  Active host:     ${active_host:-<unset>}" >&2
+  echo "  CLI / engine:     $cli (podman=$is_podman)" >&2
+  echo "  Active context:   $active_ctx" >&2
+  echo "  Active host:      ${active_host:-<unset>}" >&2
   if [[ "$is_podman" -eq 1 ]]; then
-    echo "  Podman VM sock:  ${podman_remote_sock:-<unknown>}" >&2
-    echo "  Podman host sock:${podman_machine_sock:-<unknown>}" >&2
+    echo "  Podman VM sock:   ${podman_remote_sock:-<unknown>}" >&2
+    echo "  Podman host sock: ${podman_machine_sock:-<unknown>}" >&2
   fi
-  echo "  Socket candidates tried:" >&2
-  for cand in ${candidates[@]+"${candidates[@]}"}; do
-    echo "    - $cand" >&2
+  echo "  Candidates tried:" >&2
+  local f
+  for f in ${failures[@]+"${failures[@]}"}; do
+    echo "    - $f" >&2
   done
-  if [[ -n "$last_cand" ]]; then
-    echo "Diagnostic from last candidate ($last_cand):" >&2
-    "$cli" run --rm --entrypoint "" \
-      ${sec_args[@]+"${sec_args[@]}"} \
-      -v "${last_cand}:/var/run/docker.sock" \
-      "$image_name" \
-      bash -c 'ls -la /var/run/docker.sock 2>&1; docker version 2>&1' >&2 || true
-  fi
   echo "Tip: set COPILOT_PI_DOCKER_SOCKET=/path/to/socket or pass --no-docker." >&2
   return 1
 }
