@@ -227,35 +227,10 @@ if [[ "$NEED_BUILD" -eq 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Step 3: Extract host pi + start & verify m365-proxy
+# Step 3: One-time Chrome SSO/MFA sign-in (before starting m365-proxy so
+#         the proxy loads msal-cache.json on first boot)
 # ---------------------------------------------------------------------------
-step_header "3/5 Extract host pi and verify m365-proxy on 127.0.0.1:${PROXY_PORT}"
-
-copilot_pi_extract_from_image \
-  "$CONTAINER_CLI" \
-  "$IMAGE_NAME" \
-  "/opt/pi" \
-  "$SCRIPT_DIR/.host-pi" \
-  "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
-
-copilot_pi_ensure_proxy "$CONTAINER_CLI" "$IMAGE_NAME" "$CACHE_DIR" "$PROXY_PORT"
-
-AGENT_DIR="$CACHE_DIR/pi-agent"
-copilot_pi_sync_agent_config "$SCRIPT_DIR" "$AGENT_DIR" "$PROXY_PORT"
-
-PI_ENTRY="$SCRIPT_DIR/.host-pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
-PI_VER="$("$NODE_BIN" "$PI_ENTRY" --version 2>/dev/null | awk 'NF {last=$0} END {print last}')"
-HEALTH_JSON="$(curl -sf "http://127.0.0.1:${PROXY_PORT}/health")"
-MODEL_COUNT="$(curl -sf "http://127.0.0.1:${PROXY_PORT}/v1/models" | "$NODE_BIN" -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log((d.data||[]).length);')"
-PI_OFFLINE=1 "$NODE_BIN" "$PI_ENTRY" --agent-dir "$AGENT_DIR" --list-models >/dev/null 2>&1
-
-ok "m365-proxy healthy on http://127.0.0.1:${PROXY_PORT} ($HEALTH_JSON, $MODEL_COUNT models)"
-ok "Native macOS pi ready: v${PI_VER} (zero admin, zero host npm install)"
-
-# ---------------------------------------------------------------------------
-# Step 4: One-time Chrome SSO/MFA sign-in
-# ---------------------------------------------------------------------------
-step_header "4/5 Microsoft 365 Copilot Chrome SSO sign-in"
+step_header "3/5 Microsoft 365 Copilot Chrome SSO sign-in"
 
 mkdir -p -m 700 "$CACHE_DIR"
 DO_AUTH=0
@@ -287,6 +262,32 @@ if [[ "$DO_AUTH" -eq 1 ]]; then
     exit 1
   fi
 fi
+
+# ---------------------------------------------------------------------------
+# Step 4: Extract host pi + start & verify m365-proxy
+# ---------------------------------------------------------------------------
+step_header "4/5 Extract host pi and verify m365-proxy on 127.0.0.1:${PROXY_PORT}"
+
+copilot_pi_extract_from_image \
+  "$CONTAINER_CLI" \
+  "$IMAGE_NAME" \
+  "/opt/pi" \
+  "$SCRIPT_DIR/.host-pi" \
+  "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+
+copilot_pi_ensure_proxy "$CONTAINER_CLI" "$IMAGE_NAME" "$CACHE_DIR" "$PROXY_PORT"
+
+AGENT_DIR="$CACHE_DIR/pi-agent"
+copilot_pi_sync_agent_config "$SCRIPT_DIR" "$AGENT_DIR" "$PROXY_PORT"
+
+PI_ENTRY="$SCRIPT_DIR/.host-pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+PI_VER="$("$NODE_BIN" "$PI_ENTRY" --version 2>/dev/null | awk 'NF {last=$0} END {print last}')"
+HEALTH_JSON="$(curl -sf "http://127.0.0.1:${PROXY_PORT}/health")"
+MODEL_COUNT="$(curl -sf "http://127.0.0.1:${PROXY_PORT}/v1/models" | "$NODE_BIN" -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log((d.data||[]).length);')"
+PI_OFFLINE=1 "$NODE_BIN" "$PI_ENTRY" --agent-dir "$AGENT_DIR" --list-models >/dev/null 2>&1
+
+ok "m365-proxy healthy on http://127.0.0.1:${PROXY_PORT} ($HEALTH_JSON, $MODEL_COUNT models)"
+ok "Native macOS pi ready: v${PI_VER} (zero admin, zero host npm install)"
 
 # ---------------------------------------------------------------------------
 # Step 5: Optional live pi verification + summary

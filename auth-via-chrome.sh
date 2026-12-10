@@ -61,3 +61,9 @@ PROXY_CORE_PATH="$SCRIPT_DIR/.host-proxy/packages/core/dist/index.mjs" "$NODE_BI
   }
   console.log("Success! MSAL token acquired and cached at:", process.env.M365_CACHE_FILE);
 '
+
+# m365-proxy loads msal-cache.json into memory once at startup, so stop any
+# running proxy container to ensure the next launch loads the fresh token cache.
+if "$CONTAINER_CLI" inspect "${COPILOT_PI_PROXY_NAME:-copilot-pi-proxy}" >/dev/null 2>&1; then
+  copilot_pi_stop_proxy "$CONTAINER_CLI"
+fi
